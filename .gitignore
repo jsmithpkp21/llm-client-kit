@@ -1,0 +1,21 @@
+# Build artifacts
+dist/
+build/
+*.egg-info/
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Local caches
+.llm_cache/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+
+# Virtualenvs (if anyone runs `make setup`-style in here)
+.venv/
+venv/
+
+# Local env file if/when we add one
+.env

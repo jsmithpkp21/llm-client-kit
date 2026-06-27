@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "llm-client-kit"
+version = "0.1.0"
+description = "Cached LLM client with Ollama + Anthropic provider dispatch, fixture mode, and JSON-schema-strict completions."
+readme = "README.md"
+requires-python = ">=3.11"
+authors = [{ name = "Jonathan Smith" }]
+license = { text = "MIT" }
+# No runtime deps for the Ollama path (stdlib urllib). Anthropic is
+# optional; consumers that use PROVIDER_ANTHROPIC must install it via
+# the `anthropic` extra. Kept optional so a kit consumer that only
+# uses Ollama doesn't carry the SDK install cost.
+dependencies = []
+
+[project.optional-dependencies]
+anthropic = ["anthropic>=0.40"]
+
+[project.urls]
+Homepage = "https://github.com/jsmithpkp21/llm-client-kit"
+Issues = "https://github.com/jsmithpkp21/llm-client-kit/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
