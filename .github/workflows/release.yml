@@ -1,0 +1,101 @@
+name: release
+
+# Tag-triggered publish to PyPI with a mandatory secret-scan gate.
+#
+# Triggered on `v*.*.*` tag pushes. Two jobs run in sequence:
+#
+# 1. `secret-scan` — gitleaks scans the working tree (the exact code
+#    that will be packaged) plus the full git history. Any finding
+#    aborts the workflow before the build step runs, so a leaked
+#    credential cannot reach the wheel that ships to PyPI.
+#
+# 2. `publish` — only runs when `secret-scan` passes. Builds the
+#    sdist + wheel, then uploads via `pypa/gh-action-pypi-publish`
+#    using PyPI Trusted Publisher OIDC (no long-lived API token in
+#    repo secrets — short-lived OIDC token minted per-run via
+#    `id-token: write`). Trusted publisher must be registered at
+#    https://pypi.org/manage/account/publishing/ pointing at this
+#    repo + this workflow filename before the first tag push.
+#
+# Action pins are strict semver per the broader project convention.
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions: {}
+
+jobs:
+  secret-scan:
+    name: pre-publish secret scan (blocking)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: checkout (full history for gitleaks)
+        uses: actions/checkout@v6.0.2
+        with:
+          # gitleaks needs all refs to scan history, not just the
+          # tag's tree. A secret committed in any prior commit is
+          # also a leak since git history ships with the repo.
+          fetch-depth: 0
+
+      - name: install gitleaks
+        env:
+          GITLEAKS_VERSION: "8.21.2"
+        run: |
+          set -euo pipefail
+          curl -sSL -o gitleaks.tar.gz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          tar -xzf gitleaks.tar.gz gitleaks
+          sudo mv gitleaks /usr/local/bin/gitleaks
+          gitleaks version
+
+      - name: scan working tree
+        # `gitleaks dir` scans the checked-out files — the exact
+        # content that will end up in the published wheel. Redact
+        # so any finding's actual secret value never appears in the
+        # workflow log (the log is public on a public repo).
+        run: gitleaks dir --no-banner --redact --verbose .
+
+      - name: scan git history
+        # `gitleaks git` scans every commit reachable from the tag.
+        # Anything ever committed (even later removed) is in the
+        # public repo history, so a leak there is still a leak.
+        run: gitleaks git --no-banner --redact --verbose .
+
+  publish:
+    name: publish to PyPI
+    needs: secret-scan
+    runs-on: ubuntu-24.04
+    permissions:
+      # Required for PyPI Trusted Publisher OIDC. The action exchanges
+      # this short-lived GitHub-issued token for a short-lived PyPI
+      # upload token at request time. No persistent secrets in repo.
+      id-token: write
+      contents: read
+    steps:
+      - name: checkout
+        uses: actions/checkout@v6.0.2
+
+      - name: setup python
+        uses: actions/setup-python@v6.0.0
+        with:
+          python-version: "3.11"
+
+      - name: install build deps
+        run: python -m pip install --upgrade pip build
+
+      - name: build sdist + wheel
+        run: python -m build
+
+      - name: verify build artifacts exist
+        run: |
+          set -euo pipefail
+          ls -la dist/
+          test -n "$(ls dist/*.whl 2>/dev/null)" || { echo "no wheel built"; exit 1; }
+          test -n "$(ls dist/*.tar.gz 2>/dev/null)" || { echo "no sdist built"; exit 1; }
+
+      - name: publish to PyPI (trusted publisher OIDC)
+        uses: pypa/gh-action-pypi-publish@v1.13.0
