@@ -3,8 +3,14 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "llm-client-kit"
-version = "0.1.0"
+# PyPI distribution name is namespaced with `jsmithpkp-` so the
+# top-level slot isn't claimed under a generic name. The Python
+# import path stays `llm_client_kit` (PyPI name and import name are
+# allowed to differ, e.g. `python-dateutil` → `dateutil`), so
+# consumers don't have to rewrite imports when bumping from the
+# internal-pypiserver build to the public-PyPI build.
+name = "jsmithpkp-llm-client-kit"
+version = "0.1.3"
 description = "Cached LLM client with Ollama + Anthropic provider dispatch, fixture mode, and JSON-schema-strict completions."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -25,6 +31,12 @@ Issues = "https://github.com/jsmithpkp21/llm-client-kit/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+# PEP 561 marker: tells mypy/pyright the package ships its own type
+# information so consumers don't have to install a separate stubs
+# package or set ignore_missing_imports.
+llm_client_kit = ["py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

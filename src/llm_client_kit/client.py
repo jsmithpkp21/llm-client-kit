@@ -22,7 +22,9 @@ import os
 import socket
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
+
+_LLMClientT = TypeVar("_LLMClientT", bound="LLMClient")
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
@@ -249,7 +251,7 @@ class LLMClient:
         return self._provider
 
     @classmethod
-    def from_env(cls) -> LLMClient:
+    def from_env(cls: type[_LLMClientT]) -> _LLMClientT:
         fixture_mode = os.getenv(_FIXTURE_ENV, "0").strip() == "1"
         default_cache_dir = "tests/fixtures/llm_cache" if fixture_mode else ".llm_cache"
         cache_dir = Path(

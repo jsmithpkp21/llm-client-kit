@@ -2,21 +2,18 @@
 
 Cached, fixture-aware LLM client with **Ollama** (default) and **Anthropic** provider dispatch. Carved out of `resume-builder/src/resume_builder/llm_client.py` so it can be shared across internal Python apps without each app rolling its own dispatch + caching layer.
 
+PyPI: [`jsmithpkp-llm-client-kit`](https://pypi.org/project/jsmithpkp-llm-client-kit/). Import path stays `llm_client_kit` (PyPI distribution name and Python import name are allowed to differ).
+
 ## Install
 
-From the internal pypiserver:
-
 ```bash
-pip install \
-    --extra-index-url http://host.docker.internal:8081/simple/ \
-    llm-client-kit
+pip install jsmithpkp-llm-client-kit
 ```
 
 For the Anthropic provider path, install the extra:
 
 ```bash
-pip install --extra-index-url http://host.docker.internal:8081/simple/ \
-    'llm-client-kit[anthropic]'
+pip install 'jsmithpkp-llm-client-kit[anthropic]'
 ```
 
 ## Public API
@@ -88,13 +85,19 @@ See class docstrings for the full rationale.
 
 ## Releasing
 
+Releases are automated. Tag-triggered workflow at `.github/workflows/release.yml`:
+
+1. Bump `version` in `pyproject.toml` and `__version__` in `src/llm_client_kit/__init__.py` on a PR.
+2. After the PR merges, tag `vX.Y.Z` on `main` and push the tag.
+3. The `release` workflow runs `gitleaks` against the working tree AND full git history — any finding aborts the workflow before the build. Then `python -m build` produces sdist + wheel, and `pypa/gh-action-pypi-publish` uploads via PyPI Trusted Publisher OIDC (no API token stored in repo secrets).
+
 ```bash
-python -m build
-twine upload \
-    --repository-url http://localhost:8081 \
-    --username upload \
-    --password "$(pass pypiserver/upload)" \
-    dist/*
+# example bump-and-release flow
+git switch main && git pull
+# (PR merged that bumps version to 0.1.4)
+git tag v0.1.4
+git push origin v0.1.4
+# watch: gh run watch
 ```
 
-`twine` and `build` aren't kit deps — install them in your dev venv as needed.
+The secret-scan step is **mandatory** and is the only thing standing between an accidentally-committed credential and a published wheel. Do not edit the workflow to skip it without first understanding what it catches.
