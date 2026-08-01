@@ -87,3 +87,52 @@ def test_fixture_mode_misses_raise_runtime_error(tmp_path: Path) -> None:
             system_prompt="x",
             user_payload={"q": "y"},
         )
+
+
+# ---------------------------------------------------------------------------
+# #2: complete_json must accept both raw JSON and JSON wrapped in a markdown
+# code fence. The fence-strip helper is exercised directly here.
+# ---------------------------------------------------------------------------
+
+from llm_client_kit.client import _strip_markdown_code_fence  # noqa: E402
+
+
+def test_strip_markdown_code_fence_passes_raw_json_through_unchanged() -> None:
+    """Non-fenced content must not be modified."""
+    raw = '{"summary": "hello"}'
+    assert _strip_markdown_code_fence(raw) == raw
+
+
+def test_strip_markdown_code_fence_unwraps_json_fenced_content() -> None:
+    """A ```json ...``` wrapper must be stripped so json.loads succeeds
+    on the returned string."""
+    fenced = '```json\n{"overall_fit_score": 72}\n```'
+    assert _strip_markdown_code_fence(fenced) == '{"overall_fit_score": 72}'
+
+
+def test_strip_markdown_code_fence_unwraps_bare_fenced_content() -> None:
+    """A ``` ...``` wrapper without a language tag must also be stripped."""
+    fenced = '```\n{"a": 1}\n```'
+    assert _strip_markdown_code_fence(fenced) == '{"a": 1}'
+
+
+def test_strip_markdown_code_fence_tolerates_surrounding_whitespace() -> None:
+    """Leading/trailing whitespace around the fence markers must be tolerated."""
+    fenced = '   \n```json\n{"a": 1}\n```   \n'
+    assert _strip_markdown_code_fence(fenced) == '{"a": 1}'
+
+
+def test_strip_markdown_code_fence_is_case_insensitive_on_language_tag() -> None:
+    """Uppercase language tag (```JSON) still strips."""
+    fenced = '```JSON\n{"a": 1}\n```'
+    assert _strip_markdown_code_fence(fenced) == '{"a": 1}'
+
+
+def test_strip_markdown_code_fence_does_not_strip_internal_backticks() -> None:
+    """Content that CONTAINS a code fence internally (but is not wrapped by
+    one) is NOT modified — the regex is anchored to start-and-end of string.
+    This prevents accidental stripping when the LLM includes a code sample
+    in its answer without wrapping the whole response.
+    """
+    raw = 'Preface text. ```json\n{"a": 1}\n``` Trailing text.'
+    assert _strip_markdown_code_fence(raw) == raw
