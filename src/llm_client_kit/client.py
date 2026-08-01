@@ -19,6 +19,7 @@ import errno
 import hashlib
 import json
 import os
+import re
 import socket
 from dataclasses import dataclass
 from pathlib import Path
@@ -204,6 +205,32 @@ def _is_endpoint_unreachable(exc: BaseException) -> bool:
     return err_no in _UNREACHABLE_ERRNOS
 
 
+# Matches an entire response that consists of a markdown code fence with
+# optional ``json`` language tag: ```json\n...\n``` or ```\n...\n```. Group 1
+# captures the JSON body; whitespace around the fence markers is tolerated.
+# See #2 — llama3.1:8b and similar OpenAI-compatible models sometimes wrap
+# JSON in fences (per prompt / temperature / instruction phrasing) and
+# ``json.loads`` fails on the leading backticks. Strip defensively before
+# parsing so both fenced and unfenced responses parse identically.
+_MARKDOWN_JSON_FENCE_RE = re.compile(
+    r"\A\s*```(?:json)?\s*\n(.*?)\n\s*```\s*\Z",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def _strip_markdown_code_fence(content: str) -> str:
+    """Return ``content`` with a wrapping markdown code fence removed.
+
+    Passes non-fenced content through unchanged. Matches the entire string
+    (start-to-end anchored) so a fence-shaped substring inside a longer
+    plain-text response is not stripped by accident.
+    """
+    match = _MARKDOWN_JSON_FENCE_RE.match(content)
+    if match:
+        return match.group(1)
+    return content
+
+
 class LLMClient:
     """OpenAI-compatible chat client with file cache and fixture mode."""
 
@@ -379,8 +406,9 @@ class LLMClient:
             namespace=namespace,
             response_schema=response_schema,
         )
+        raw = _strip_markdown_code_fence(response.content)
         try:
-            parsed = json.loads(response.content)
+            parsed = json.loads(raw)
         except json.JSONDecodeError as exc:
             raise ValueError(
                 f"LLM response was not valid JSON for namespace={namespace} "
