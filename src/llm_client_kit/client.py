@@ -612,7 +612,7 @@ class LLMClient:
             route=active,
         )
         try:
-            self._write_cache(cache_path=cache_path, content=content)
+            self._write_cache(cache_path=cache_path, content=content, route=active)
         except OSError as exc:
             # Same rationale as the read path above: a disk/permission failure
             # writing the cache must not bypass callers' (RuntimeError,
@@ -963,12 +963,45 @@ class LLMClient:
             raise ValueError("LLM cache payload missing content string")
         return content
 
-    def _write_cache(self, *, cache_path: Path, content: str) -> None:
+    def _write_cache(
+        self,
+        *,
+        cache_path: Path,
+        content: str,
+        route: _ResolvedRoute | None = None,
+    ) -> None:
+        # PR #6 r3 Copilot catch: cache file metadata must reflect
+        # the ACTUAL dispatch that produced the response, not the
+        # client defaults. Pre-r3, routed responses stored
+        # ``self._model`` / ``self._endpoint`` in the file — cache
+        # lookup worked correctly (key uses route values; read only
+        # consults ``content``) but provenance was wrong for routed
+        # entries: a reviewer looking at a cache file for a routed
+        # response would see the client's default model, not the
+        # route's. ``route`` falls back to client defaults when the
+        # caller doesn't thread one so direct-call test paths keep
+        # working.
+        if route is None:
+            route = _ResolvedRoute(
+                provider=self._provider,
+                model=self._model,
+                endpoint=self._endpoint,
+                api_key=self._api_key,
+                max_tokens=self._max_tokens,
+                max_tokens_override=None,
+            )
         pass  # runtime-guard call dropped in kit fork (host-app concern)
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "model": self._model,
-            "endpoint": self._endpoint,
+        payload: dict[str, Any] = {
+            "model": route.model,
+            "endpoint": route.endpoint,
+            "provider": route.provider,
             "content": content,
         }
+        # Only include max_tokens_override when the route explicitly
+        # set it — keeps the file metadata self-documenting about
+        # which calls had a route-level cap vs. inherited the client
+        # default.
+        if route.max_tokens_override is not None:
+            payload["max_tokens_override"] = route.max_tokens_override
         cache_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
