@@ -376,7 +376,9 @@ class TestFromEnvForwardsRoutes:
     ) -> None:
         """from_env(namespace_routes=...) constructs the client with
         the routes forwarded through to __init__."""
-        monkeypatch.setenv("RESUME_BUILDER_LLM_PROVIDER", "ollama")
+        # Explicitly clear the operator session-override env var so
+        # the precedence test below doesn't contaminate this one.
+        monkeypatch.delenv("RESUME_BUILDER_LLM_PROVIDER", raising=False)
         monkeypatch.setenv("RESUME_BUILDER_LLM_CACHE_DIR", str(tmp_path / ".llm_cache"))
         routes = {
             "judge_stage": NamespaceRoute(
@@ -395,12 +397,176 @@ class TestFromEnvForwardsRoutes:
     ) -> None:
         """Backward compat: callers that don't pass namespace_routes
         to from_env continue to construct without routes."""
-        monkeypatch.setenv("RESUME_BUILDER_LLM_PROVIDER", "ollama")
+        monkeypatch.delenv("RESUME_BUILDER_LLM_PROVIDER", raising=False)
         monkeypatch.setenv("RESUME_BUILDER_LLM_CACHE_DIR", str(tmp_path / ".llm_cache"))
         client = LLMClient.from_env()
         # Every namespace resolves to env-configured defaults.
         for ns in ("alpha", "beta"):
             assert client._resolve_route(ns).model == "llama3.1:8b"
+
+    def test_env_provider_override_takes_precedence_over_routes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """PR #6 r2 Copilot catch + issue #5 scope: when the operator
+        explicitly sets ``RESUME_BUILDER_LLM_PROVIDER`` in the
+        environment, every call goes through the chosen provider —
+        namespace_routes are dropped for the session. This keeps
+        reproduction + debugging simple: operators can force a
+        single-provider run regardless of consumer code's routing
+        config."""
+        monkeypatch.setenv("RESUME_BUILDER_LLM_PROVIDER", "anthropic")
+        monkeypatch.setenv("RESUME_BUILDER_LLM_API_KEY", "sk-ant-test")
+        monkeypatch.setenv("RESUME_BUILDER_LLM_CACHE_DIR", str(tmp_path / ".llm_cache"))
+        routes = {
+            "judge_stage": NamespaceRoute(
+                provider=PROVIDER_OLLAMA, model="llama3.2:3b"
+            ),
+        }
+        client = LLMClient.from_env(namespace_routes=routes)
+        # Even though ``judge_stage`` had an Ollama route configured,
+        # the explicit env override drops the routes so the resolved
+        # dispatch uses Anthropic for every namespace.
+        resolved = client._resolve_route("judge_stage")
+        assert resolved.provider == "anthropic", (
+            f"#5 scope + #6 r2: explicit RESUME_BUILDER_LLM_PROVIDER "
+            f"must drop routes for the session; got {resolved.provider!r}"
+        )
+        assert resolved.model == "claude-sonnet-4-6"
+
+    def test_unset_env_provider_still_applies_routes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Regression safety: when the operator did NOT set
+        ``RESUME_BUILDER_LLM_PROVIDER`` explicitly, routes are
+        preserved. Only an explicit session override drops them."""
+        monkeypatch.delenv("RESUME_BUILDER_LLM_PROVIDER", raising=False)
+        monkeypatch.setenv("RESUME_BUILDER_LLM_CACHE_DIR", str(tmp_path / ".llm_cache"))
+        routes = {
+            "judge_stage": NamespaceRoute(
+                provider=PROVIDER_OLLAMA, model="llama3.2:3b"
+            ),
+        }
+        client = LLMClient.from_env(namespace_routes=routes)
+        resolved = client._resolve_route("judge_stage")
+        assert resolved.model == "llama3.2:3b"  # route applied
+
+
+class TestOllamaMaxTokensPayload:
+    """PR #6 r2 Copilot catch: an Ollama route with ``max_tokens``
+    override must forward the cap in the outgoing request payload,
+    not just disambiguate the cache key. Field stays absent when the
+    route didn't set max_tokens — preserves pre-#5 outgoing-request
+    shape for every existing caller."""
+
+    def _capture_ollama_payload(
+        self,
+        *,
+        tmp_path: Path,
+        routes: dict[str, NamespaceRoute] | None,
+        namespace: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> dict[str, object]:
+        """Dispatch an Ollama request against a mock ``urlopen`` that
+        captures the POST body and returns a canned chat-completions
+        response. Returns the captured payload as a parsed dict so
+        the caller can assert field presence / value."""
+        import json as _json
+        from io import BytesIO
+
+        import llm_client_kit.client as kit
+
+        captured: dict[str, object] = {}
+
+        class _FakeResponse:
+            def __init__(self, body: bytes) -> None:
+                self._body = body
+
+            def __enter__(self) -> _FakeResponse:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return self._body
+
+        def _fake_urlopen(req: object, timeout: float) -> _FakeResponse:
+            # Capture outgoing payload for assertion.
+            data = getattr(req, "data", b"")
+            if data:
+                captured.update(_json.loads(data))
+            body = _json.dumps(
+                {"choices": [{"message": {"content": '{"ok": true}'}}]}
+            ).encode("utf-8")
+            return _FakeResponse(body)
+
+        monkeypatch.setattr(kit, "urlopen", _fake_urlopen)
+        client = _make_client(namespace_routes=routes, tmp_path=tmp_path)
+        client.complete_json(
+            namespace=namespace,
+            system_prompt="system",
+            user_payload={"a": 1},
+        )
+        return captured
+
+    def test_route_max_tokens_forwarded_in_ollama_payload(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A route with ``max_tokens=32`` must cause the outgoing
+        Ollama request body to include ``max_tokens: 32``."""
+        routes = {
+            "capped": NamespaceRoute(
+                provider=PROVIDER_OLLAMA, model="llama3.2:3b", max_tokens=32
+            ),
+        }
+        payload = self._capture_ollama_payload(
+            tmp_path=tmp_path,
+            routes=routes,
+            namespace="capped",
+            monkeypatch=monkeypatch,
+        )
+        assert payload.get("max_tokens") == 32, (
+            f"#6 r2 regression: Ollama payload must carry the route's "
+            f"max_tokens override; got {payload!r}"
+        )
+
+    def test_unrouted_ollama_payload_omits_max_tokens(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Backward compat: an un-routed Ollama call must NOT include
+        ``max_tokens`` in the outgoing payload (preserves pre-#5
+        request shape)."""
+        payload = self._capture_ollama_payload(
+            tmp_path=tmp_path,
+            routes=None,
+            namespace="unrouted",
+            monkeypatch=monkeypatch,
+        )
+        assert "max_tokens" not in payload, (
+            f"backward-compat: unrouted Ollama calls must not gain a "
+            f"max_tokens field in the outgoing payload; got {payload!r}"
+        )
+
+    def test_route_without_max_tokens_override_omits_field(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Backward compat: a route that only overrides provider /
+        model (not max_tokens) must NOT send a max_tokens field in
+        the outgoing payload — the route 'inherits' the client
+        default cap but doesn't force it into the request."""
+        routes = {
+            "no_cap": NamespaceRoute(provider=PROVIDER_OLLAMA, model="llama3.2:3b"),
+        }
+        payload = self._capture_ollama_payload(
+            tmp_path=tmp_path,
+            routes=routes,
+            namespace="no_cap",
+            monkeypatch=monkeypatch,
+        )
+        assert "max_tokens" not in payload, (
+            "routes without max_tokens override must preserve pre-#5 "
+            "payload shape (no max_tokens field)"
+        )
 
 
 class TestBackwardCompat:

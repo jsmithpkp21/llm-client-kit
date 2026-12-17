@@ -428,6 +428,15 @@ class LLMClient:
                 max_tokens = parsed_max if parsed_max > 0 else _DEFAULT_MAX_TOKENS
         else:
             max_tokens = _DEFAULT_MAX_TOKENS
+        # PR #6 r2 Copilot catch + issue #5 scope: an operator-level
+        # ``RESUME_BUILDER_LLM_PROVIDER`` session override takes
+        # precedence over namespace_routes so reproduction + debugging
+        # stays simple. When the env var is explicitly set, drop all
+        # routes for this session so every call goes through the
+        # chosen provider.
+        effective_routes = namespace_routes
+        if _PROVIDER_ENV in os.environ and namespace_routes:
+            effective_routes = None
         return cls(
             endpoint=endpoint,
             model=model,
@@ -437,7 +446,7 @@ class LLMClient:
             provider=provider,
             api_key=api_key,
             max_tokens=max_tokens,
-            namespace_routes=namespace_routes,
+            namespace_routes=effective_routes,
         )
 
     def complete_json(
@@ -727,12 +736,19 @@ class LLMClient:
                     "strict": True,
                 },
             }
-        payload = {
+        payload: dict[str, Any] = {
             "model": route.model,
             "messages": messages,
             "temperature": 0,
             "response_format": response_format,
         }
+        # PR #6 r2 Copilot catch: forward route-level ``max_tokens``
+        # caps in the Ollama payload so generation is actually capped.
+        # Field stays absent when the route didn't set a cap (or no
+        # route matched) — preserves pre-#5 outgoing-request shape
+        # for every existing caller / un-overridden namespace.
+        if route.max_tokens_override is not None:
+            payload["max_tokens"] = route.max_tokens_override
         request = Request(
             route.endpoint,
             data=json.dumps(payload).encode("utf-8"),
