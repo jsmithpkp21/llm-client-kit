@@ -7,6 +7,7 @@ from llm_client_kit.client import (
     LLMClient,
     LLMEndpointUnreachableError,
     LLMResponse,
+    NamespaceRoute,
 )
 
 __all__ = [
@@ -14,8 +15,9 @@ __all__ = [
     "LLMClient",
     "LLMEndpointUnreachableError",
     "LLMResponse",
+    "NamespaceRoute",
     "PROVIDER_ANTHROPIC",
     "PROVIDER_OLLAMA",
 ]
 
-__version__ = "0.1.3"
+__version__ = "0.2.0"
