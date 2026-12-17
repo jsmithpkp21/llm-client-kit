@@ -205,6 +205,21 @@ class NamespaceRoute:
             )
         if not self.model.strip():
             raise ValueError("NamespaceRoute.model must be a non-empty string")
+        # PR #6 r1 Copilot catch: the Anthropic adapter does not pass
+        # ``endpoint`` to the SDK (the SDK manages the URL internally),
+        # so an Anthropic route with an endpoint override would
+        # cache-disambiguate against the override but still dispatch
+        # to the SDK's default URL — a silent divergence between cache
+        # identity and real destination. Reject it at construction so
+        # the misconfiguration surfaces fast. Anthropic-compatible
+        # gateway support (via SDK ``base_url``) can be a follow-up
+        # with its own test coverage.
+        if self.provider == PROVIDER_ANTHROPIC and self.endpoint is not None:
+            raise ValueError(
+                "NamespaceRoute.endpoint is not supported with "
+                "provider='anthropic' — the Anthropic SDK manages its "
+                "own URL. Set endpoint only on Ollama routes."
+            )
 
 
 @dataclass(frozen=True)
@@ -215,6 +230,16 @@ class _ResolvedRoute:
     ``complete_json`` call: either a matching :class:`NamespaceRoute`
     layered over the client defaults (route fields win when non-None),
     or the client defaults verbatim when no route matches.
+
+    ``max_tokens_override`` is distinct from ``max_tokens``:
+    ``max_tokens`` is the effective cap used for dispatch (always
+    an int after client-default fallback); ``max_tokens_override``
+    is the route-supplied value or ``None`` if the route didn't
+    override it (or no route matched). PR #6 round-1 Copilot catch:
+    cache key disambiguates on the OVERRIDE so routed namespaces
+    changing their cap don't replay a cached truncated response,
+    while unrouted / un-overridden namespaces keep the legacy
+    cache-key shape (no key invalidation on the kit upgrade).
     """
 
     provider: str
@@ -222,6 +247,7 @@ class _ResolvedRoute:
     endpoint: str
     api_key: str | None
     max_tokens: int
+    max_tokens_override: int | None = None
 
 
 # Errno values that indicate the LLM endpoint is not reachable at all
@@ -344,7 +370,17 @@ class LLMClient:
         return self._provider
 
     @classmethod
-    def from_env(cls: type[_LLMClientT]) -> _LLMClientT:
+    def from_env(
+        cls: type[_LLMClientT],
+        *,
+        namespace_routes: dict[str, NamespaceRoute] | None = None,
+    ) -> _LLMClientT:
+        """Construct a client from the ``RESUME_BUILDER_LLM_*`` env
+        convention. ``namespace_routes`` is forwarded to the
+        constructor so env-configured consumers can mix per-namespace
+        overrides without reimplementing env parsing. Default
+        ``None`` → pre-#5 behavior unchanged.
+        """
         fixture_mode = os.getenv(_FIXTURE_ENV, "0").strip() == "1"
         default_cache_dir = "tests/fixtures/llm_cache" if fixture_mode else ".llm_cache"
         cache_dir = Path(
@@ -401,6 +437,7 @@ class LLMClient:
             provider=provider,
             api_key=api_key,
             max_tokens=max_tokens,
+            namespace_routes=namespace_routes,
         )
 
     def complete_json(
@@ -505,6 +542,7 @@ class LLMClient:
                 endpoint=self._endpoint,
                 api_key=self._api_key,
                 max_tokens=self._max_tokens,
+                max_tokens_override=None,
             )
         return _ResolvedRoute(
             provider=route.provider,
@@ -514,6 +552,11 @@ class LLMClient:
             max_tokens=route.max_tokens
             if route.max_tokens is not None
             else self._max_tokens,
+            # PR #6 r1: expose the raw route-level override so the
+            # cache key can disambiguate on it. ``None`` when the
+            # route didn't set max_tokens (falls through to client
+            # default, same as pre-#5 shape).
+            max_tokens_override=route.max_tokens,
         )
 
     def _chat(
@@ -607,6 +650,16 @@ class LLMClient:
         # the same prompt, so include the schema in the cache key.
         if response_schema is not None:
             payload["response_schema"] = response_schema
+        # PR #6 r1 Copilot catch: a route-level ``max_tokens`` override
+        # changes the response length and must disambiguate cache
+        # entries — otherwise a routed call with cap=32 that
+        # truncated a response would replay that truncated response
+        # when the route is bumped to cap=1024. Only included when
+        # the route explicitly set max_tokens; unrouted and
+        # un-overridden namespaces keep the legacy cache-key shape
+        # so pre-#5 cached entries remain valid on upgrade.
+        if route.max_tokens_override is not None:
+            payload["max_tokens_override"] = route.max_tokens_override
         serialized = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
