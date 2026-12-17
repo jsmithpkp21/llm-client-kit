@@ -569,6 +569,132 @@ class TestOllamaMaxTokensPayload:
         )
 
 
+class TestCacheFileProvenance:
+    """PR #6 r3 Copilot catch: cache file metadata must reflect the
+    actual route that produced the response, not the client
+    defaults. Cache correctness was unaffected (key uses route
+    values, read ignores metadata), but cache-file provenance was
+    wrong for routed entries — a reviewer looking at a cache file
+    for a routed response would see the client's default model
+    instead of the route's model."""
+
+    def _run_capture_cache_file(
+        self,
+        *,
+        tmp_path: Path,
+        routes: dict[str, NamespaceRoute] | None,
+        namespace: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> dict[str, object]:
+        """Dispatch through a mocked urlopen so a real cache file
+        gets written, then parse + return its payload for assertion."""
+        import json as _json
+
+        import llm_client_kit.client as kit
+
+        class _FakeResponse:
+            def __init__(self, body: bytes) -> None:
+                self._body = body
+
+            def __enter__(self) -> _FakeResponse:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return self._body
+
+        def _fake_urlopen(req: object, timeout: float) -> _FakeResponse:
+            body = _json.dumps(
+                {"choices": [{"message": {"content": '{"ok": true}'}}]}
+            ).encode("utf-8")
+            return _FakeResponse(body)
+
+        monkeypatch.setattr(kit, "urlopen", _fake_urlopen)
+        client = _make_client(namespace_routes=routes, tmp_path=tmp_path)
+        client.complete_json(
+            namespace=namespace,
+            system_prompt="system",
+            user_payload={"a": 1},
+        )
+        # Find the cache file — tmp_path/.llm_cache/llm_response_*.json
+        cache_dir = tmp_path / ".llm_cache"
+        cache_files = list(cache_dir.glob("llm_response_*.json"))
+        assert len(cache_files) == 1, (
+            f"expected exactly one cache file; got {cache_files}"
+        )
+        return _json.loads(cache_files[0].read_text("utf-8"))
+
+    def test_routed_cache_file_records_route_model_and_endpoint(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#6 r3 regression: cache file metadata must carry the
+        route's model + endpoint, not the client's defaults."""
+        routes = {
+            "judge": NamespaceRoute(
+                provider=PROVIDER_OLLAMA,
+                model="llama3.2:3b",
+                endpoint="http://custom:11434/v1/chat/completions",
+            ),
+        }
+        payload = self._run_capture_cache_file(
+            tmp_path=tmp_path,
+            routes=routes,
+            namespace="judge",
+            monkeypatch=monkeypatch,
+        )
+        assert payload["model"] == "llama3.2:3b", (
+            f"#6 r3: cache file must record the ROUTE's model, "
+            f"not the client default; got {payload!r}"
+        )
+        assert payload["endpoint"] == "http://custom:11434/v1/chat/completions"
+        # Provider also recorded for full provenance.
+        assert payload.get("provider") == "ollama"
+
+    def test_routed_cache_file_records_max_tokens_override(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """When a route sets max_tokens, the cache file records the
+        override as provenance context."""
+        routes = {
+            "capped": NamespaceRoute(
+                provider=PROVIDER_OLLAMA, model="llama3.2:3b", max_tokens=32
+            ),
+        }
+        payload = self._run_capture_cache_file(
+            tmp_path=tmp_path,
+            routes=routes,
+            namespace="capped",
+            monkeypatch=monkeypatch,
+        )
+        assert payload.get("max_tokens_override") == 32
+
+    def test_unrouted_cache_file_records_client_defaults(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Unrouted call records the client's defaults. ``provider``
+        is now included unconditionally as useful provenance;
+        ``max_tokens_override`` stays absent when no route override.
+
+        Cache reads ignore all metadata beyond ``content``, so the
+        added ``provider`` field doesn't break pre-r3 cached-file
+        compatibility — readers skip unknown fields."""
+        payload = self._run_capture_cache_file(
+            tmp_path=tmp_path,
+            routes=None,
+            namespace="unrouted",
+            monkeypatch=monkeypatch,
+        )
+        assert payload["model"] == "llama3.1:8b"
+        assert payload["endpoint"] == "http://localhost:11434/v1/chat/completions"
+        # Provider is present (useful metadata, cheap to always
+        # write) but max_tokens_override stays absent when there's
+        # no route-level override.
+        assert payload.get("provider") == "ollama"
+        assert "max_tokens_override" not in payload
+
+
 class TestBackwardCompat:
     """Constructing an ``LLMClient`` without ``namespace_routes`` is
     identical to pre-#5 behavior. Public API surface retains the
