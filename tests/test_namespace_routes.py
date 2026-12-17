@@ -59,17 +59,44 @@ class TestNamespaceRouteDataclass:
         assert route.api_key is None
         assert route.max_tokens is None
 
-    def test_full_construction(self) -> None:
+    def test_full_construction_anthropic_without_endpoint(self) -> None:
+        """PR #6 r1: Anthropic routes don't accept endpoint overrides
+        (the SDK manages its URL). Full field coverage without
+        ``endpoint`` set."""
         route = NamespaceRoute(
             provider=PROVIDER_ANTHROPIC,
             model="claude-haiku-4-5-20251001",
-            endpoint="https://api.anthropic.com/v1/messages",
             api_key="sk-ant-test",
             max_tokens=1024,
         )
-        assert route.endpoint == "https://api.anthropic.com/v1/messages"
+        assert route.endpoint is None
         assert route.api_key == "sk-ant-test"
         assert route.max_tokens == 1024
+
+    def test_full_construction_ollama_with_endpoint(self) -> None:
+        """Ollama routes DO accept endpoint overrides for custom
+        gateway / mock server scenarios."""
+        route = NamespaceRoute(
+            provider=PROVIDER_OLLAMA,
+            model="llama3.2:3b",
+            endpoint="http://custom-ollama:11434/v1/chat/completions",
+            max_tokens=512,
+        )
+        assert route.endpoint == "http://custom-ollama:11434/v1/chat/completions"
+        assert route.max_tokens == 512
+
+    def test_rejects_anthropic_endpoint_override(self) -> None:
+        """PR #6 r1 Copilot catch: an Anthropic route with endpoint
+        override would cache-disambiguate against the override but
+        still dispatch to the SDK's default URL — silent divergence
+        between cache identity and real destination. Reject at
+        construction so the misconfiguration surfaces fast."""
+        with pytest.raises(ValueError, match="endpoint is not supported"):
+            NamespaceRoute(
+                provider=PROVIDER_ANTHROPIC,
+                model="claude-sonnet-4-6",
+                endpoint="https://api.anthropic.com/v1/messages",
+            )
 
     def test_rejects_unknown_provider(self) -> None:
         with pytest.raises(ValueError, match="unsupported LLM provider"):
@@ -245,6 +272,135 @@ class TestCacheKeyDisambiguation:
             "cache key, unaffected by whether other namespaces are "
             "routed"
         )
+
+
+class TestMaxTokensCacheKey:
+    """PR #6 r1 Copilot catch: a route-level ``max_tokens`` override
+    changes the response length and must disambiguate cache entries.
+    Legacy un-overridden shape is preserved so pre-#5 cached entries
+    remain valid on upgrade."""
+
+    def test_route_max_tokens_in_cache_key(self, tmp_path: Path) -> None:
+        """Two routes identical except for ``max_tokens`` produce
+        different cache keys for the same (namespace, prompt,
+        payload) triple."""
+        messages = [
+            {"role": "system", "content": "s"},
+            {"role": "user", "content": '{"a": 1}'},
+        ]
+        client_low = _make_client(
+            namespace_routes={
+                "stage": NamespaceRoute(
+                    provider=PROVIDER_OLLAMA,
+                    model="llama3.2:3b",
+                    max_tokens=32,
+                ),
+            },
+            tmp_path=tmp_path,
+        )
+        client_high = _make_client(
+            namespace_routes={
+                "stage": NamespaceRoute(
+                    provider=PROVIDER_OLLAMA,
+                    model="llama3.2:3b",
+                    max_tokens=1024,
+                ),
+            },
+            tmp_path=tmp_path / "high",
+        )
+        key_low = client_low._cache_key(
+            messages=messages,
+            namespace="stage",
+            route=client_low._resolve_route("stage"),
+        )
+        key_high = client_high._cache_key(
+            messages=messages,
+            namespace="stage",
+            route=client_high._resolve_route("stage"),
+        )
+        assert key_low != key_high, (
+            "#6 r1 regression: max_tokens override must disambiguate "
+            "cache keys — otherwise a truncated response at cap=32 "
+            "would replay when cap bumps to 1024"
+        )
+
+    def test_route_without_max_tokens_preserves_legacy_cache_shape(
+        self, tmp_path: Path
+    ) -> None:
+        """When a route doesn't override max_tokens, the cache key
+        omits the ``max_tokens_override`` field entirely — so pre-#5
+        cached entries (which never had this field) stay valid for
+        routed namespaces that only override provider/model."""
+        messages = [
+            {"role": "system", "content": "s"},
+            {"role": "user", "content": '{"a": 1}'},
+        ]
+        client_no_routes = _make_client(tmp_path=tmp_path)
+        # Different cache dirs to keep the filesystem lookups isolated;
+        # we compare cache keys directly rather than cache contents.
+        client_routed_no_tokens = _make_client(
+            namespace_routes={
+                "stage": NamespaceRoute(provider=PROVIDER_OLLAMA, model="llama3.1:8b"),
+            },
+            tmp_path=tmp_path / "routed",
+        )
+        # Routing a namespace to the SAME provider+model as the
+        # client default (no actual dispatch change) + no max_tokens
+        # override must produce the SAME cache key as the un-routed
+        # client. This proves the key shape didn't gain a spurious
+        # max_tokens_override=null that would invalidate cached
+        # entries on upgrade.
+        key_default = client_no_routes._cache_key(
+            messages=messages,
+            namespace="stage",
+            route=client_no_routes._resolve_route("stage"),
+        )
+        key_routed = client_routed_no_tokens._cache_key(
+            messages=messages,
+            namespace="stage",
+            route=client_routed_no_tokens._resolve_route("stage"),
+        )
+        assert key_default == key_routed, (
+            "legacy cache-key shape preserved for routes that don't "
+            "override max_tokens; got different keys"
+        )
+
+
+class TestFromEnvForwardsRoutes:
+    """PR #6 r1 Copilot catch: ``from_env`` must accept + forward
+    ``namespace_routes`` so env-configured consumers can use routing
+    without reimplementing env parsing."""
+
+    def test_from_env_accepts_namespace_routes_kwarg(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """from_env(namespace_routes=...) constructs the client with
+        the routes forwarded through to __init__."""
+        monkeypatch.setenv("RESUME_BUILDER_LLM_PROVIDER", "ollama")
+        monkeypatch.setenv("RESUME_BUILDER_LLM_CACHE_DIR", str(tmp_path / ".llm_cache"))
+        routes = {
+            "judge_stage": NamespaceRoute(
+                provider=PROVIDER_OLLAMA, model="llama3.2:3b"
+            ),
+        }
+        client = LLMClient.from_env(namespace_routes=routes)
+        resolved = client._resolve_route("judge_stage")
+        assert resolved.model == "llama3.2:3b"
+        # Unrouted namespace falls back to env-configured defaults.
+        resolved_default = client._resolve_route("other_stage")
+        assert resolved_default.model == "llama3.1:8b"  # _DEFAULT_MODEL
+
+    def test_from_env_without_routes_kwarg_unchanged(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Backward compat: callers that don't pass namespace_routes
+        to from_env continue to construct without routes."""
+        monkeypatch.setenv("RESUME_BUILDER_LLM_PROVIDER", "ollama")
+        monkeypatch.setenv("RESUME_BUILDER_LLM_CACHE_DIR", str(tmp_path / ".llm_cache"))
+        client = LLMClient.from_env()
+        # Every namespace resolves to env-configured defaults.
+        for ns in ("alpha", "beta"):
+            assert client._resolve_route(ns).model == "llama3.1:8b"
 
 
 class TestBackwardCompat:
