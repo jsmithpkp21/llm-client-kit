@@ -23,7 +23,7 @@ import re
 import socket
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 _LLMClientT = TypeVar("_LLMClientT", bound="LLMClient")
 from urllib.error import URLError
@@ -168,6 +168,62 @@ class AnthropicProviderError(Exception):
 _VALID_PROVIDERS = frozenset({PROVIDER_OLLAMA, PROVIDER_ANTHROPIC})
 
 
+@dataclass(frozen=True)
+class NamespaceRoute:
+    """Per-namespace override of the client's default provider / model.
+
+    Allows an ``LLMClient`` configured for one provider (typically
+    Anthropic Sonnet for capability-bounded creative generation) to
+    route specific namespaces to a different provider (typically a
+    small local Ollama model for cheap yes/no / enum classifications).
+
+    Pass ``namespace_routes={<ns>: NamespaceRoute(...)}`` at construction
+    (or via :meth:`LLMClient.from_env`'s kwarg). Each field except
+    ``provider`` and ``model`` is optional — ``None`` falls back to the
+    client's default. Cache keys include the resolved provider / model
+    / endpoint, so routed namespaces never collide with the default's
+    cached entries.
+
+    ``provider`` is typed as ``Literal["ollama", "anthropic"]`` so mypy
+    catches typos at the construction site. The existing
+    ``PROVIDER_OLLAMA`` / ``PROVIDER_ANTHROPIC`` constants remain the
+    canonical named-value anchors and are the recommended way to
+    construct a ``NamespaceRoute``.
+    """
+
+    provider: Literal["ollama", "anthropic"]
+    model: str
+    endpoint: str | None = None
+    api_key: str | None = None
+    max_tokens: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.provider not in _VALID_PROVIDERS:
+            raise ValueError(
+                f"unsupported LLM provider {self.provider!r}; "
+                f"expected one of {sorted(_VALID_PROVIDERS)}"
+            )
+        if not self.model.strip():
+            raise ValueError("NamespaceRoute.model must be a non-empty string")
+
+
+@dataclass(frozen=True)
+class _ResolvedRoute:
+    """Internal struct returned by :meth:`LLMClient._resolve_route`.
+
+    Represents the effective dispatch parameters for a single
+    ``complete_json`` call: either a matching :class:`NamespaceRoute`
+    layered over the client defaults (route fields win when non-None),
+    or the client defaults verbatim when no route matches.
+    """
+
+    provider: str
+    model: str
+    endpoint: str
+    api_key: str | None
+    max_tokens: int
+
+
 # Errno values that indicate the LLM endpoint is not reachable at all
 # (connection refused, host unreachable, DNS resolution failure). When
 # urllib raises one of these the request returns essentially instantly,
@@ -245,6 +301,7 @@ class LLMClient:
         provider: str = _DEFAULT_PROVIDER,
         api_key: str | None = None,
         max_tokens: int = _DEFAULT_MAX_TOKENS,
+        namespace_routes: dict[str, NamespaceRoute] | None = None,
     ) -> None:
         if provider not in _VALID_PROVIDERS:
             raise ValueError(
@@ -260,6 +317,15 @@ class LLMClient:
         self._provider = provider
         self._api_key = api_key
         self._max_tokens = max_tokens
+        # Issue #5: per-namespace model/provider routing. ``None``
+        # (the default) is the backward-compatible path — every call
+        # goes through the client's configured defaults. When
+        # populated, ``_resolve_route(namespace)`` returns the
+        # matching route layered over defaults so routed namespaces
+        # can target a different provider / model (e.g. a small
+        # local Ollama model for cheap yes/no classifications while
+        # the rest of the build stays on Anthropic Sonnet).
+        self._namespace_routes: dict[str, NamespaceRoute] = dict(namespace_routes or {})
 
     @property
     def endpoint(self) -> str:
@@ -421,6 +487,35 @@ class LLMClient:
             )
         return parsed
 
+    def _resolve_route(self, namespace: str) -> _ResolvedRoute:
+        """Resolve the effective dispatch route for ``namespace``.
+
+        If ``namespace_routes`` has a matching entry, its fields
+        layer over the client defaults: route fields win where
+        non-``None``, client defaults fill in the rest.
+
+        If no match, returns the client defaults verbatim — the
+        pre-#5 behavior.
+        """
+        route = self._namespace_routes.get(namespace)
+        if route is None:
+            return _ResolvedRoute(
+                provider=self._provider,
+                model=self._model,
+                endpoint=self._endpoint,
+                api_key=self._api_key,
+                max_tokens=self._max_tokens,
+            )
+        return _ResolvedRoute(
+            provider=route.provider,
+            model=route.model,
+            endpoint=route.endpoint if route.endpoint is not None else self._endpoint,
+            api_key=route.api_key if route.api_key is not None else self._api_key,
+            max_tokens=route.max_tokens
+            if route.max_tokens is not None
+            else self._max_tokens,
+        )
+
     def _chat(
         self,
         *,
@@ -428,8 +523,12 @@ class LLMClient:
         namespace: str,
         response_schema: dict[str, Any] | None = None,
     ) -> LLMResponse:
+        active = self._resolve_route(namespace)
         cache_key = self._cache_key(
-            messages=messages, namespace=namespace, response_schema=response_schema
+            messages=messages,
+            namespace=namespace,
+            response_schema=response_schema,
+            route=active,
         )
         cache_path = self._cache_dir / f"llm_response_{cache_key}.json"
         pass  # runtime-guard call dropped in kit fork (host-app concern)
@@ -455,7 +554,10 @@ class LLMClient:
             )
 
         content = self._request_chat_completion(
-            messages, namespace=namespace, response_schema=response_schema
+            messages,
+            namespace=namespace,
+            response_schema=response_schema,
+            route=active,
         )
         try:
             self._write_cache(cache_path=cache_path, content=content)
@@ -475,17 +577,31 @@ class LLMClient:
         messages: list[dict[str, str]],
         namespace: str,
         response_schema: dict[str, Any] | None = None,
+        route: _ResolvedRoute | None = None,
     ) -> str:
+        # #5: read from the resolved route when supplied so routed
+        # namespaces produce disambiguated cache entries. Falls back
+        # to client defaults when no route is passed (keeps the test
+        # helpers and any existing code paths that invoke _cache_key
+        # outside _chat working unchanged).
+        if route is None:
+            route = _ResolvedRoute(
+                provider=self._provider,
+                model=self._model,
+                endpoint=self._endpoint,
+                api_key=self._api_key,
+                max_tokens=self._max_tokens,
+            )
         payload: dict[str, Any] = {
             "namespace": namespace,
-            "model": self._model,
+            "model": route.model,
             "messages": messages,
-            "endpoint": self._endpoint,
+            "endpoint": route.endpoint,
             # Provider is part of the key so Ollama and Anthropic don't
             # share cache entries — even when the prompts and model name
             # collide by accident, their output shapes and JSON-mode
             # enforcement differ.
-            "provider": self._provider,
+            "provider": route.provider,
         }
         # Different schemas legitimately produce different model output for
         # the same prompt, so include the schema in the cache key.
@@ -520,10 +636,26 @@ class LLMClient:
         *,
         namespace: str = "",
         response_schema: dict[str, Any] | None = None,
+        route: _ResolvedRoute | None = None,
     ) -> str:
-        if self._provider == PROVIDER_ANTHROPIC:
+        # #5: use the resolved route when supplied so routed namespaces
+        # dispatch to the correct provider / model / endpoint /
+        # api_key. Fall back to client defaults when route is None
+        # (keeps internal callers that don't thread a route working).
+        if route is None:
+            route = _ResolvedRoute(
+                provider=self._provider,
+                model=self._model,
+                endpoint=self._endpoint,
+                api_key=self._api_key,
+                max_tokens=self._max_tokens,
+            )
+        if route.provider == PROVIDER_ANTHROPIC:
             return self._request_anthropic(
-                messages, namespace=namespace, response_schema=response_schema
+                messages,
+                namespace=namespace,
+                response_schema=response_schema,
+                route=route,
             )
         # Default: weak json mode (valid JSON, any keys). When a schema is
         # supplied: OpenAI-compatible strict json_schema mode — Ollama
@@ -543,13 +675,13 @@ class LLMClient:
                 },
             }
         payload = {
-            "model": self._model,
+            "model": route.model,
             "messages": messages,
             "temperature": 0,
             "response_format": response_format,
         }
         request = Request(
-            self._endpoint,
+            route.endpoint,
             data=json.dumps(payload).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",
@@ -577,7 +709,7 @@ class LLMClient:
             # one and burning the per-stage timeout budget.
             if _is_endpoint_unreachable(exc):
                 raise LLMEndpointUnreachableError(
-                    f"LLM endpoint unreachable at {self._endpoint}: {exc}"
+                    f"LLM endpoint unreachable at {route.endpoint}: {exc}"
                 ) from exc
             raise RuntimeError(f"LLM request failed: {exc}") from exc
 
@@ -606,6 +738,7 @@ class LLMClient:
         *,
         namespace: str = "",
         response_schema: dict[str, Any] | None = None,
+        route: _ResolvedRoute | None = None,
     ) -> str:
         """Single Anthropic chat-completion call via the official SDK.
 
@@ -647,13 +780,24 @@ class LLMClient:
         ImportError surfaces directly (not wrapped) since it's a setup
         failure, not a runtime degradation candidate.
         """
+        # #5: use route when supplied so a per-namespace Anthropic
+        # route with its own model / api_key / max_tokens dispatches
+        # correctly. Falls back to client defaults when route is None.
+        if route is None:
+            route = _ResolvedRoute(
+                provider=self._provider,
+                model=self._model,
+                endpoint=self._endpoint,
+                api_key=self._api_key,
+                max_tokens=self._max_tokens,
+            )
         # API-key validation goes BEFORE the SDK import: a missing key
         # is a configuration error and should surface as an
         # AnthropicProviderError regardless of whether the SDK is
         # installed. CI's test-fast / test-slow images don't carry the
         # `anthropic` dep, so importing first would mask the api-key
         # check behind an ImportError on those images.
-        if not self._api_key:
+        if not route.api_key:
             raise AnthropicProviderError(
                 "anthropic provider requires an API key via "
                 "RESUME_BUILDER_LLM_API_KEY or ANTHROPIC_API_KEY"
@@ -692,8 +836,8 @@ class LLMClient:
                 user_messages.append({"role": role, "content": content})
 
         kwargs: dict[str, Any] = {
-            "model": self._model,
-            "max_tokens": self._max_tokens,
+            "model": route.model,
+            "max_tokens": route.max_tokens,
             "messages": user_messages,
         }
         if system_blocks:
@@ -710,7 +854,7 @@ class LLMClient:
         timeout = (
             self._resolve_timeout(namespace) if namespace else self._timeout_seconds
         )
-        client = anthropic.Anthropic(api_key=self._api_key, timeout=timeout)
+        client = anthropic.Anthropic(api_key=route.api_key, timeout=timeout)
         try:
             response = client.messages.create(**kwargs)
         except APIConnectionError as exc:
