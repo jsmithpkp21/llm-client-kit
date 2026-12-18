@@ -154,6 +154,61 @@ class TestResolveRouteFallback:
         # because the route didn't override them.
         assert resolved.endpoint == "http://localhost:11434/v1/chat/completions"
 
+    def test_cross_provider_route_uses_target_provider_default_endpoint(
+        self, tmp_path: Path
+    ) -> None:
+        """PR #6 r7 Copilot catch: a cross-provider route without
+        an explicit endpoint must use the TARGET provider's default
+        endpoint, not the source provider's endpoint. Pre-r7, an
+        Ollama route on an Anthropic-default client fell through to
+        the Anthropic URL and the Ollama HTTP path POSTed to
+        api.anthropic.com — dispatch failed."""
+        import llm_client_kit.client as kit
+
+        client = LLMClient(
+            endpoint=kit._DEFAULT_ANTHROPIC_ENDPOINT,
+            model="claude-sonnet-4-6",
+            cache_dir=tmp_path / ".llm_cache",
+            fixture_mode=False,
+            provider=PROVIDER_ANTHROPIC,
+            api_key="sk-ant-test",
+            namespace_routes={
+                "judge": NamespaceRoute(
+                    provider=PROVIDER_OLLAMA,
+                    model="llama3.2:3b",
+                    # No explicit endpoint — must resolve to the
+                    # Ollama default, not inherit the Anthropic URL.
+                ),
+            },
+        )
+        resolved = client._resolve_route("judge")
+        assert resolved.endpoint == kit._DEFAULT_CHAT_ENDPOINT, (
+            f"#6 r7 regression: cross-provider route without explicit "
+            f"endpoint must use the target provider's default; got "
+            f"{resolved.endpoint!r}"
+        )
+
+    def test_reverse_cross_provider_route_uses_anthropic_default(
+        self, tmp_path: Path
+    ) -> None:
+        """Mirror of the above: Ollama-default client + Anthropic
+        route without explicit endpoint resolves to the Anthropic
+        default endpoint."""
+        import llm_client_kit.client as kit
+
+        client = _make_client(
+            namespace_routes={
+                "judge": NamespaceRoute(
+                    provider=PROVIDER_ANTHROPIC,
+                    model="claude-haiku-4-5-20251001",
+                    api_key="sk-ant-test",
+                ),
+            },
+            tmp_path=tmp_path,
+        )
+        resolved = client._resolve_route("judge")
+        assert resolved.endpoint == kit._DEFAULT_ANTHROPIC_ENDPOINT
+
     def test_route_endpoint_overrides_client_default(self, tmp_path: Path) -> None:
         client = _make_client(
             namespace_routes={
@@ -721,6 +776,62 @@ class TestApiKeyProviderIsolation:
         )
         resolved = client._resolve_route("special")
         assert resolved.api_key == "sk-ant-override"
+
+    def test_same_provider_different_endpoint_does_not_inherit_api_key(
+        self, tmp_path: Path
+    ) -> None:
+        """PR #6 r7 Copilot catch: credential inheritance must gate
+        on BOTH provider AND effective-endpoint. A client
+        authenticated against gateway A with a route to gateway B
+        (same Ollama provider, different endpoints, no route key)
+        must NOT inherit the gateway-A key — otherwise r4's
+        Bearer-forwarding would ship it to gateway B."""
+        client = LLMClient(
+            endpoint="https://gateway-a.example.com/v1/chat/completions",
+            model="llama3.1:8b",
+            cache_dir=tmp_path / ".llm_cache",
+            fixture_mode=False,
+            provider=PROVIDER_OLLAMA,
+            api_key="sk-gateway-a-key",
+            namespace_routes={
+                "to_b": NamespaceRoute(
+                    provider=PROVIDER_OLLAMA,
+                    model="llama3.2:3b",
+                    endpoint="https://gateway-b.example.com/v1/chat/completions",
+                ),
+            },
+        )
+        resolved = client._resolve_route("to_b")
+        assert resolved.endpoint == "https://gateway-b.example.com/v1/chat/completions"
+        assert resolved.api_key is None, (
+            f"#6 r7 regression: same-provider cross-endpoint route "
+            f"must not inherit the source-endpoint api_key; got "
+            f"{resolved.api_key!r}"
+        )
+
+    def test_same_provider_same_endpoint_still_inherits_api_key(
+        self, tmp_path: Path
+    ) -> None:
+        """Regression safety: same-provider + same-endpoint (route
+        changes only model / max_tokens) still inherits the client's
+        api_key — that's the normal 'route to a different model on
+        the same authenticated gateway' case."""
+        client = LLMClient(
+            endpoint="https://gateway.example.com/v1/chat/completions",
+            model="llama3.1:8b",
+            cache_dir=tmp_path / ".llm_cache",
+            fixture_mode=False,
+            provider=PROVIDER_OLLAMA,
+            api_key="sk-gateway-key",
+            namespace_routes={
+                "small_model": NamespaceRoute(
+                    provider=PROVIDER_OLLAMA, model="llama3.2:3b"
+                ),
+            },
+        )
+        resolved = client._resolve_route("small_model")
+        assert resolved.endpoint == "https://gateway.example.com/v1/chat/completions"
+        assert resolved.api_key == "sk-gateway-key"
 
     def test_cross_provider_route_with_own_api_key_uses_its_own(
         self, tmp_path: Path

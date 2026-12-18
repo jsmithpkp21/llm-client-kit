@@ -571,25 +571,47 @@ class LLMClient:
                 max_tokens=self._max_tokens,
                 max_tokens_override=None,
             )
-        # PR #6 r4 Copilot catch: api_key must NOT be inherited
-        # across providers. An Ollama route on an Anthropic-default
-        # client would otherwise pull the client's Anthropic key
-        # into its _ResolvedRoute — a semantic cross-wiring bug and
-        # a latent credential-leak risk if the Ollama path grows
-        # Authorization-header forwarding. Only inherit the client
-        # api_key when the route's provider matches the client's;
-        # otherwise require the route to supply its own key (or run
-        # unauthenticated).
+
+        # PR #6 r7 Copilot catch: cross-provider endpoint inheritance.
+        # Pre-r7, an Ollama route on an Anthropic-default client fell
+        # through to the client's Anthropic URL — the Ollama HTTP
+        # path then tried to POST an OpenAI-compat payload to
+        # ``https://api.anthropic.com/v1/messages`` and the dispatch
+        # failed. Cross-provider routes without an explicit endpoint
+        # must use the TARGET provider's default endpoint, not the
+        # source provider's endpoint.
+        if route.endpoint is not None:
+            resolved_endpoint = route.endpoint
+        elif route.provider == self._provider:
+            resolved_endpoint = self._endpoint
+        else:
+            resolved_endpoint = (
+                _DEFAULT_ANTHROPIC_ENDPOINT
+                if route.provider == PROVIDER_ANTHROPIC
+                else _DEFAULT_CHAT_ENDPOINT
+            )
+
+        # PR #6 r4 + r7 Copilot catches: api_key must NOT be inherited
+        # across providers (r4) OR across endpoints within the same
+        # provider (r7). The r4 provider-match-only gate missed the
+        # same-provider-different-endpoint case: a client
+        # authenticated against gateway A with a route to gateway B
+        # (both Ollama provider, different URLs) would still ship
+        # the gateway-A key as Bearer to gateway B. Inheritance now
+        # requires BOTH provider AND effective-endpoint match —
+        # otherwise the route must supply its own api_key (or run
+        # unauthenticated against the target host).
         if route.api_key is not None:
             resolved_key = route.api_key
-        elif route.provider == self._provider:
+        elif route.provider == self._provider and resolved_endpoint == self._endpoint:
             resolved_key = self._api_key
         else:
             resolved_key = None
+
         return _ResolvedRoute(
             provider=route.provider,
             model=route.model,
-            endpoint=route.endpoint if route.endpoint is not None else self._endpoint,
+            endpoint=resolved_endpoint,
             api_key=resolved_key,
             max_tokens=route.max_tokens
             if route.max_tokens is not None
