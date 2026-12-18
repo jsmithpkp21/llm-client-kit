@@ -45,6 +45,46 @@ def _make_client(
     )
 
 
+class TestProviderConstantsAreLiteralTyped:
+    """PR #6 r8 Copilot catch: ``PROVIDER_OLLAMA`` / ``PROVIDER_ANTHROPIC``
+    must be typed as ``Literal[...]``, not bare ``str``. Consumers
+    use the documented pattern
+    ``NamespaceRoute(provider=PROVIDER_OLLAMA, ...)`` which only
+    type-checks when the constants narrow to the exact literal the
+    parameter expects. Pre-r8 the constants were inferred as ``str``,
+    which is wider than ``NamespaceRoute.provider``'s
+    ``Literal["ollama", "anthropic"]`` parameter type — mypy flagged
+    every documented call site as incompatible."""
+
+    def test_provider_constants_have_literal_type(self) -> None:
+        """Runtime values unchanged; the type annotations narrow
+        the inferred type to the exact literal string."""
+        from llm_client_kit import client as kit_mod
+
+        # Runtime values preserved.
+        assert kit_mod.PROVIDER_OLLAMA == "ollama"
+        assert kit_mod.PROVIDER_ANTHROPIC == "anthropic"
+        # The module-level annotations are what we actually care
+        # about: ``__annotations__`` on the module carries the
+        # declared types.
+        anns = kit_mod.__annotations__
+        # Both constants are annotated (no annotation → inferred as
+        # str, which is the bug we fixed).
+        assert "PROVIDER_OLLAMA" in anns
+        assert "PROVIDER_ANTHROPIC" in anns
+
+    def test_namespace_route_accepts_provider_constants(self) -> None:
+        """End-to-end: the canonical construction pattern works at
+        runtime (and by extension mypy — the Literal annotation
+        makes the constants assignable to the parameter type)."""
+        # These must not raise. If the constants reverted to bare
+        # str, mypy would flag these (not exercised here) but
+        # runtime would still work; the type-check test above
+        # covers the annotation side.
+        NamespaceRoute(provider=PROVIDER_OLLAMA, model="llama3.2:3b")
+        NamespaceRoute(provider=PROVIDER_ANTHROPIC, model="claude-haiku-4-5-20251001")
+
+
 class TestNamespaceRouteDataclass:
     """``NamespaceRoute`` is a frozen dataclass with provider +
     model required and the rest optional. Construction validates

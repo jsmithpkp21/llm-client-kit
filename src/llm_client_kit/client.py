@@ -56,9 +56,17 @@ _API_KEY_ENV = "RESUME_BUILDER_LLM_API_KEY"
 _MAX_TOKENS_ENV = "RESUME_BUILDER_LLM_MAX_TOKENS"
 
 # Supported provider identifiers.
-PROVIDER_OLLAMA = "ollama"
-PROVIDER_ANTHROPIC = "anthropic"
-_DEFAULT_PROVIDER = PROVIDER_OLLAMA
+#
+# PR #6 r8 Copilot catch: typed as ``Literal[...]`` not bare ``str``
+# so consumers using the documented pattern
+# ``NamespaceRoute(provider=PROVIDER_OLLAMA, ...)`` type-check
+# cleanly. Without the explicit annotation mypy infers these as
+# ``str``, which is wider than ``NamespaceRoute.provider``'s
+# ``Literal["ollama", "anthropic"]`` parameter type and flags every
+# call site as incompatible.
+PROVIDER_OLLAMA: Literal["ollama"] = "ollama"
+PROVIDER_ANTHROPIC: Literal["anthropic"] = "anthropic"
+_DEFAULT_PROVIDER: Literal["ollama", "anthropic"] = PROVIDER_OLLAMA
 
 # When the user opts into the Anthropic provider but doesn't override
 # the model env var, default to Sonnet 4.6 — cost-efficient frontier
@@ -425,6 +433,7 @@ class LLMClient:
         #    Ollama-gateway) endpoint on any call made with
         #    ``RESUME_BUILDER_LLM_PROVIDER=ollama``.
         explicit_key = os.getenv(_API_KEY_ENV)
+        api_key: str | None
         if explicit_key:
             api_key = explicit_key
         elif provider == PROVIDER_ANTHROPIC:
@@ -601,6 +610,7 @@ class LLMClient:
         # requires BOTH provider AND effective-endpoint match —
         # otherwise the route must supply its own api_key (or run
         # unauthenticated against the target host).
+        resolved_key: str | None
         if route.api_key is not None:
             resolved_key = route.api_key
         elif route.provider == self._provider and resolved_endpoint == self._endpoint:
