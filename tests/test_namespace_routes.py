@@ -569,6 +569,221 @@ class TestOllamaMaxTokensPayload:
         )
 
 
+class TestApiKeyProviderIsolation:
+    """PR #6 r4 Copilot catch: api_key must NOT be inherited across
+    providers in ``_resolve_route``. A cross-provider route would
+    otherwise carry the client-default provider's credential into
+    the route's ``_ResolvedRoute`` — semantically wrong and a
+    latent credential-leak risk once the Ollama path forwards
+    Authorization headers (which it now does, see
+    ``TestOllamaAuthorizationHeader``)."""
+
+    def test_cross_provider_route_does_not_inherit_api_key(
+        self, tmp_path: Path
+    ) -> None:
+        """Anthropic-default client with sk-ant-... + Ollama route
+        (no api_key set) must resolve to Ollama provider with
+        api_key=None, NOT the Anthropic key."""
+        client = LLMClient(
+            endpoint="https://api.anthropic.com/v1/messages",
+            model="claude-sonnet-4-6",
+            cache_dir=tmp_path / ".llm_cache",
+            fixture_mode=False,
+            provider=PROVIDER_ANTHROPIC,
+            api_key="sk-ant-should-not-leak",
+            namespace_routes={
+                "judge": NamespaceRoute(provider=PROVIDER_OLLAMA, model="llama3.2:3b"),
+            },
+        )
+        resolved = client._resolve_route("judge")
+        assert resolved.provider == "ollama"
+        assert resolved.api_key is None, (
+            f"#6 r4 regression: Anthropic key must not leak into "
+            f"cross-provider Ollama route; got {resolved.api_key!r}"
+        )
+
+    def test_same_provider_route_inherits_api_key(self, tmp_path: Path) -> None:
+        """Anthropic-default client + Anthropic route (no api_key
+        set) correctly inherits the client's api_key."""
+        client = LLMClient(
+            endpoint="https://api.anthropic.com/v1/messages",
+            model="claude-sonnet-4-6",
+            cache_dir=tmp_path / ".llm_cache",
+            fixture_mode=False,
+            provider=PROVIDER_ANTHROPIC,
+            api_key="sk-ant-shared",
+            namespace_routes={
+                "haiku": NamespaceRoute(
+                    provider=PROVIDER_ANTHROPIC,
+                    model="claude-haiku-4-5-20251001",
+                ),
+            },
+        )
+        resolved = client._resolve_route("haiku")
+        assert resolved.provider == "anthropic"
+        # Same-provider route inherits client's api_key when its
+        # own is None — same-provider is the one case where
+        # inheriting a credential makes sense.
+        assert resolved.api_key == "sk-ant-shared"
+
+    def test_route_api_key_override_wins(self, tmp_path: Path) -> None:
+        """A route that sets its own api_key uses that key
+        regardless of provider match. This path is how a route
+        authenticates against a different Anthropic account
+        (multiple keys) or a different Ollama gateway."""
+        client = LLMClient(
+            endpoint="https://api.anthropic.com/v1/messages",
+            model="claude-sonnet-4-6",
+            cache_dir=tmp_path / ".llm_cache",
+            fixture_mode=False,
+            provider=PROVIDER_ANTHROPIC,
+            api_key="sk-ant-default",
+            namespace_routes={
+                "special": NamespaceRoute(
+                    provider=PROVIDER_ANTHROPIC,
+                    model="claude-haiku-4-5-20251001",
+                    api_key="sk-ant-override",
+                ),
+            },
+        )
+        resolved = client._resolve_route("special")
+        assert resolved.api_key == "sk-ant-override"
+
+    def test_cross_provider_route_with_own_api_key_uses_its_own(
+        self, tmp_path: Path
+    ) -> None:
+        """Ollama route that targets an authenticated gateway sets
+        its own api_key — must be used, not the client's Anthropic
+        key."""
+        client = LLMClient(
+            endpoint="https://api.anthropic.com/v1/messages",
+            model="claude-sonnet-4-6",
+            cache_dir=tmp_path / ".llm_cache",
+            fixture_mode=False,
+            provider=PROVIDER_ANTHROPIC,
+            api_key="sk-ant-default",
+            namespace_routes={
+                "gateway": NamespaceRoute(
+                    provider=PROVIDER_OLLAMA,
+                    model="llama3.2:3b",
+                    endpoint="https://openrouter.ai/api/v1/chat/completions",
+                    api_key="sk-or-gateway-key",
+                ),
+            },
+        )
+        resolved = client._resolve_route("gateway")
+        assert resolved.api_key == "sk-or-gateway-key"
+
+
+class TestOllamaAuthorizationHeader:
+    """PR #6 r4 Copilot catch: authenticated Ollama-compat gateways
+    (LiteLLM, OpenRouter, Helicone, etc.) need the route's api_key
+    forwarded as a Bearer token. Local Ollama ignores Authorization
+    headers so the forwarding is harmless for unauthenticated local
+    setups; the header is omitted entirely when no key is present
+    to keep the pre-r4 request shape."""
+
+    def _capture_ollama_headers(
+        self,
+        *,
+        tmp_path: Path,
+        routes: dict[str, NamespaceRoute] | None,
+        namespace: str,
+        monkeypatch: pytest.MonkeyPatch,
+        client_api_key: str | None = None,
+    ) -> dict[str, str]:
+        """Dispatch an Ollama request against a mock ``urlopen`` that
+        captures the request headers. Returns the captured headers
+        (as a plain dict) for assertion."""
+        import json as _json
+
+        import llm_client_kit.client as kit
+
+        captured_headers: dict[str, str] = {}
+
+        class _FakeResponse:
+            def __init__(self, body: bytes) -> None:
+                self._body = body
+
+            def __enter__(self) -> _FakeResponse:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return self._body
+
+        def _fake_urlopen(req: object, timeout: float) -> _FakeResponse:
+            # urllib.request.Request exposes headers via .header_items()
+            for name, value in req.header_items():
+                captured_headers[name] = value
+            body = _json.dumps(
+                {"choices": [{"message": {"content": '{"ok": true}'}}]}
+            ).encode("utf-8")
+            return _FakeResponse(body)
+
+        monkeypatch.setattr(kit, "urlopen", _fake_urlopen)
+        client = LLMClient(
+            endpoint="http://localhost:11434/v1/chat/completions",
+            model="llama3.1:8b",
+            cache_dir=tmp_path / ".llm_cache",
+            fixture_mode=False,
+            provider=PROVIDER_OLLAMA,
+            api_key=client_api_key,
+            namespace_routes=routes,
+        )
+        client.complete_json(
+            namespace=namespace,
+            system_prompt="system",
+            user_payload={"a": 1},
+        )
+        return captured_headers
+
+    def test_route_api_key_forwarded_as_bearer(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A route with api_key set forwards Authorization: Bearer
+        in the outgoing Ollama request."""
+        routes = {
+            "gateway": NamespaceRoute(
+                provider=PROVIDER_OLLAMA,
+                model="llama3.2:3b",
+                api_key="sk-or-test-key",
+            ),
+        }
+        headers = self._capture_ollama_headers(
+            tmp_path=tmp_path,
+            routes=routes,
+            namespace="gateway",
+            monkeypatch=monkeypatch,
+        )
+        # urllib normalizes header names to Title-Case.
+        assert headers.get("Authorization") == "Bearer sk-or-test-key", (
+            f"#6 r4 regression: Ollama request must forward route "
+            f"api_key as Bearer; got headers: {headers!r}"
+        )
+
+    def test_no_api_key_omits_authorization_header(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Backward compat: unrouted / unauthenticated Ollama
+        requests omit the Authorization header entirely. Preserves
+        pre-r4 request shape for every existing local-Ollama
+        caller."""
+        headers = self._capture_ollama_headers(
+            tmp_path=tmp_path,
+            routes=None,
+            namespace="local",
+            monkeypatch=monkeypatch,
+            client_api_key=None,
+        )
+        assert "Authorization" not in headers, (
+            f"backward compat: unauthenticated Ollama requests must "
+            f"not add an Authorization header; got {headers!r}"
+        )
+
+
 class TestCacheFileProvenance:
     """PR #6 r3 Copilot catch: cache file metadata must reflect the
     actual route that produced the response, not the client

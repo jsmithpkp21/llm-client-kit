@@ -553,11 +553,26 @@ class LLMClient:
                 max_tokens=self._max_tokens,
                 max_tokens_override=None,
             )
+        # PR #6 r4 Copilot catch: api_key must NOT be inherited
+        # across providers. An Ollama route on an Anthropic-default
+        # client would otherwise pull the client's Anthropic key
+        # into its _ResolvedRoute — a semantic cross-wiring bug and
+        # a latent credential-leak risk if the Ollama path grows
+        # Authorization-header forwarding. Only inherit the client
+        # api_key when the route's provider matches the client's;
+        # otherwise require the route to supply its own key (or run
+        # unauthenticated).
+        if route.api_key is not None:
+            resolved_key = route.api_key
+        elif route.provider == self._provider:
+            resolved_key = self._api_key
+        else:
+            resolved_key = None
         return _ResolvedRoute(
             provider=route.provider,
             model=route.model,
             endpoint=route.endpoint if route.endpoint is not None else self._endpoint,
-            api_key=route.api_key if route.api_key is not None else self._api_key,
+            api_key=resolved_key,
             max_tokens=route.max_tokens
             if route.max_tokens is not None
             else self._max_tokens,
@@ -749,10 +764,22 @@ class LLMClient:
         # for every existing caller / un-overridden namespace.
         if route.max_tokens_override is not None:
             payload["max_tokens"] = route.max_tokens_override
+        # PR #6 r4 Copilot catch: enable authenticated Ollama-compat
+        # gateways (LiteLLM, OpenRouter, Helicone, etc.) by
+        # forwarding the route's api_key as a Bearer token. Local
+        # Ollama ignores Authorization headers so sending one is
+        # harmless there; omitting the header entirely when no key
+        # is present keeps the pre-r4 request shape for local-only
+        # setups. Cross-provider inheritance already prevents an
+        # Anthropic client's key from leaking into an Ollama
+        # route's resolved api_key (see _resolve_route).
+        request_headers = {"Content-Type": "application/json"}
+        if route.api_key:
+            request_headers["Authorization"] = f"Bearer {route.api_key}"
         request = Request(
             route.endpoint,
             data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers=request_headers,
             method="POST",
         )
         request_timeout = (
