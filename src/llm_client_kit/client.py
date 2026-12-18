@@ -410,9 +410,27 @@ class LLMClient:
         )
         model = os.getenv(_MODEL_ENV, default_model).strip() or default_model
         timeout_seconds = _parse_timeout_env(os.getenv(_TIMEOUT_ENV))
-        # API-key precedence: repo-convention env first, fall through to
-        # Anthropic's own convention. None is fine for the Ollama path.
-        api_key = os.getenv(_API_KEY_ENV) or os.getenv("ANTHROPIC_API_KEY") or None
+        # API-key precedence (PR #6 r5 Copilot catch):
+        # 1. ``RESUME_BUILDER_LLM_API_KEY`` is the project-neutral
+        #    operator-explicit knob — applies to whichever provider
+        #    is selected (authenticated Ollama gateway or Anthropic
+        #    account override).
+        # 2. ``ANTHROPIC_API_KEY`` is a provider-SPECIFIC convention;
+        #    it may only be consulted when the selected provider is
+        #    ``anthropic``. Pre-r5 the fallthrough pulled this env
+        #    var unconditionally — combined with r4's Ollama
+        #    Bearer-auth forwarding, a user whose shell exported
+        #    ``ANTHROPIC_API_KEY`` for their resume-builder flows
+        #    would leak that key to their local Ollama (or custom
+        #    Ollama-gateway) endpoint on any call made with
+        #    ``RESUME_BUILDER_LLM_PROVIDER=ollama``.
+        explicit_key = os.getenv(_API_KEY_ENV)
+        if explicit_key:
+            api_key = explicit_key
+        elif provider == PROVIDER_ANTHROPIC:
+            api_key = os.getenv("ANTHROPIC_API_KEY") or None
+        else:
+            api_key = None
         # Mirror `_parse_timeout_env`: unset / empty / non-numeric /
         # zero / negative all fall back to the default. A value <= 0
         # would otherwise round-trip into the Anthropic SDK and fail at
