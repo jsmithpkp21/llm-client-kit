@@ -791,15 +791,25 @@ class LLMClient:
         # setups. Cross-provider inheritance already prevents an
         # Anthropic client's key from leaking into an Ollama
         # route's resolved api_key (see _resolve_route).
-        request_headers = {"Content-Type": "application/json"}
-        if route.api_key:
-            request_headers["Authorization"] = f"Bearer {route.api_key}"
         request = Request(
             route.endpoint,
             data=json.dumps(payload).encode("utf-8"),
-            headers=request_headers,
+            headers={"Content-Type": "application/json"},
             method="POST",
         )
+        # PR #6 r6 Copilot catch: redirect-safe credential handling.
+        # urllib's default HTTPRedirectHandler forwards normal
+        # headers (including Authorization) to the redirected origin.
+        # A cross-origin 3xx from an authenticated Ollama gateway
+        # (CDN edge, auth-refresh flow, or a malicious response
+        # mutation) would therefore leak the Bearer key to the new
+        # host. ``add_unredirected_header`` is urllib's purpose-
+        # built API for sensitive headers: the handler reads
+        # ``req.headers`` when constructing redirected requests but
+        # does NOT copy ``req.unredirected_hdrs``, so the
+        # Authorization stays scoped to the configured gateway only.
+        if route.api_key:
+            request.add_unredirected_header("Authorization", f"Bearer {route.api_key}")
         request_timeout = (
             self._resolve_timeout(namespace) if namespace else self._timeout_seconds
         )

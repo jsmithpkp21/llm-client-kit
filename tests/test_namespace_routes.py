@@ -856,6 +856,95 @@ class TestOllamaAuthorizationHeader:
             f"not add an Authorization header; got {headers!r}"
         )
 
+    def test_authorization_header_is_unredirected(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#6 r6 Copilot catch: urllib's default redirect handler
+        forwards normal headers (including Authorization) to
+        redirected origins — a cross-origin 3xx from an
+        authenticated Ollama gateway would leak the Bearer key to
+        the new host.
+
+        Fix: Authorization is added via ``add_unredirected_header``,
+        so it lives in ``req.unredirected_hdrs`` (sent on the
+        initial request) but NOT in ``req.headers`` (which the
+        redirect handler copies when constructing the redirected
+        request).
+
+        Verify: capture the outgoing ``Request`` object and assert:
+        - ``header_items()`` contains Authorization (initial request
+          carries it)
+        - ``headers`` dict does NOT contain Authorization (redirect
+          handler would not copy it)
+        - ``unredirected_hdrs`` contains Authorization (the correct
+          storage)
+        """
+        import json as _json
+
+        import llm_client_kit.client as kit
+
+        captured_req: dict[str, object] = {}
+
+        class _FakeResponse:
+            def __init__(self, body: bytes) -> None:
+                self._body = body
+
+            def __enter__(self) -> _FakeResponse:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def read(self) -> bytes:
+                return self._body
+
+        def _fake_urlopen(req: object, timeout: float) -> _FakeResponse:
+            captured_req["request"] = req
+            body = _json.dumps(
+                {"choices": [{"message": {"content": '{"ok": true}'}}]}
+            ).encode("utf-8")
+            return _FakeResponse(body)
+
+        monkeypatch.setattr(kit, "urlopen", _fake_urlopen)
+        client = LLMClient(
+            endpoint="https://gateway.example.com/v1/chat/completions",
+            model="llama3.1:8b",
+            cache_dir=tmp_path / ".llm_cache",
+            fixture_mode=False,
+            provider=PROVIDER_OLLAMA,
+            api_key=None,
+            namespace_routes={
+                "gateway": NamespaceRoute(
+                    provider=PROVIDER_OLLAMA,
+                    model="llama3.2:3b",
+                    api_key="sk-or-sensitive",
+                ),
+            },
+        )
+        client.complete_json(
+            namespace="gateway",
+            system_prompt="system",
+            user_payload={"a": 1},
+        )
+
+        req = captured_req["request"]
+        # header_items() includes BOTH headers and unredirected_hdrs,
+        # so the Authorization is present on the initial outgoing
+        # request (the gateway receives it).
+        assert any(name == "Authorization" for name, _ in req.header_items()), (
+            "Authorization must be on the initial outgoing request"
+        )
+        # But headers (the redirect-propagated dict) does NOT
+        # contain it — the redirect handler won't leak it to a
+        # different origin.
+        assert "Authorization" not in dict(req.headers), (
+            f"#6 r6 regression: Authorization must not be in req.headers "
+            f"(which the redirect handler copies to redirected origins); "
+            f"got {dict(req.headers)!r}"
+        )
+        # Confirm it's in the correct storage.
+        assert "Authorization" in dict(req.unredirected_hdrs)
+
 
 class TestCacheFileProvenance:
     """PR #6 r3 Copilot catch: cache file metadata must reflect the
