@@ -451,6 +451,79 @@ class TestFromEnvForwardsRoutes:
         assert resolved.model == "llama3.2:3b"  # route applied
 
 
+class TestFromEnvApiKeyProviderGating:
+    """PR #6 r5 Copilot catch: ``from_env`` must not pull
+    ``ANTHROPIC_API_KEY`` when the selected provider is Ollama —
+    otherwise the key leaks to local Ollama / custom Ollama-gateway
+    endpoints via r4's Authorization-header forwarding. This gates
+    the fallback by provider so the project-neutral
+    ``RESUME_BUILDER_LLM_API_KEY`` still works for all providers,
+    but the provider-specific ``ANTHROPIC_API_KEY`` only applies
+    when provider=anthropic."""
+
+    def test_ollama_provider_ignores_anthropic_api_key_env(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """RESUME_BUILDER_LLM_PROVIDER=ollama with ANTHROPIC_API_KEY
+        set in env must NOT pull the Anthropic key into the client.
+        Pre-r5 this leaked; r4's Bearer forwarding would then send
+        the Anthropic key to the Ollama endpoint."""
+        monkeypatch.setenv("RESUME_BUILDER_LLM_PROVIDER", "ollama")
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-should-not-leak")
+        monkeypatch.delenv("RESUME_BUILDER_LLM_API_KEY", raising=False)
+        monkeypatch.setenv("RESUME_BUILDER_LLM_CACHE_DIR", str(tmp_path / ".llm_cache"))
+        client = LLMClient.from_env()
+        resolved = client._resolve_route("any_namespace")
+        assert resolved.api_key is None, (
+            f"#6 r5 regression: ANTHROPIC_API_KEY must not leak into "
+            f"the Ollama client's api_key; got {resolved.api_key!r}"
+        )
+
+    def test_anthropic_provider_uses_anthropic_api_key_env(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Regression safety: when provider=anthropic, the
+        ANTHROPIC_API_KEY fallback still applies (that's the whole
+        point of the provider-specific env var)."""
+        monkeypatch.setenv("RESUME_BUILDER_LLM_PROVIDER", "anthropic")
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-legitimate")
+        monkeypatch.delenv("RESUME_BUILDER_LLM_API_KEY", raising=False)
+        monkeypatch.setenv("RESUME_BUILDER_LLM_CACHE_DIR", str(tmp_path / ".llm_cache"))
+        client = LLMClient.from_env()
+        resolved = client._resolve_route("any_namespace")
+        assert resolved.api_key == "sk-ant-legitimate"
+
+    def test_explicit_key_env_applies_across_providers(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``RESUME_BUILDER_LLM_API_KEY`` is the project-neutral
+        operator-explicit knob — applies regardless of provider so
+        authenticated Ollama gateways work."""
+        monkeypatch.setenv("RESUME_BUILDER_LLM_PROVIDER", "ollama")
+        monkeypatch.setenv("RESUME_BUILDER_LLM_API_KEY", "sk-or-gateway-key")
+        # Even with Anthropic key also set, the explicit project-
+        # neutral env var wins.
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-not-used")
+        monkeypatch.setenv("RESUME_BUILDER_LLM_CACHE_DIR", str(tmp_path / ".llm_cache"))
+        client = LLMClient.from_env()
+        resolved = client._resolve_route("any_namespace")
+        assert resolved.api_key == "sk-or-gateway-key"
+
+    def test_explicit_key_precedence_over_anthropic_key_env(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Even for the anthropic provider, the explicit
+        ``RESUME_BUILDER_LLM_API_KEY`` wins over
+        ``ANTHROPIC_API_KEY`` — matches pre-r5 precedence."""
+        monkeypatch.setenv("RESUME_BUILDER_LLM_PROVIDER", "anthropic")
+        monkeypatch.setenv("RESUME_BUILDER_LLM_API_KEY", "sk-ant-explicit")
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-fallback")
+        monkeypatch.setenv("RESUME_BUILDER_LLM_CACHE_DIR", str(tmp_path / ".llm_cache"))
+        client = LLMClient.from_env()
+        resolved = client._resolve_route("any_namespace")
+        assert resolved.api_key == "sk-ant-explicit"
+
+
 class TestOllamaMaxTokensPayload:
     """PR #6 r2 Copilot catch: an Ollama route with ``max_tokens``
     override must forward the cap in the outgoing request payload,
